@@ -455,21 +455,29 @@ const solvedAt = (d) => S.flip[d] === 0 && S.twist[d] === 0 && S.fr[d] === 0 && 
   S.par[d] === 0 && T.merge[S.utu[d] * 336 + S.ubd[d]] === 0;
 
 // ---------------------------------------------------------------- tail map
-// All G1 states within TAIL_K phase-2 moves of solved, by BFS.  The map
-// stores packed = dist * 32 + (moveTowardSolved + 1), so a phase-2 solution
-// is rebuilt by walking predecessor moves back to solved.
-const TAIL_K = 7;
+// All G1 states within TAIL_K phase-2 moves of solved, by BFS.  Stored in
+// an open-addressing hash table (typed arrays) for fast lookup in the hot
+// loops: packed = dist * 32 + (moveTowardSolved + 1).
+const TAIL_K = 8;
 const tailKey = (u, e, f, pa) => ((u * 20160 + e) * 24 + f) * 2 + pa;
-let TAIL = null;
+const TAIL_CAP = 1 << 24, TAIL_MASK = TAIL_CAP - 1;
+const TAIL_KEYS = new Float64Array(TAIL_CAP);
+const TAIL_VALS = new Int32Array(TAIL_CAP).fill(-1);
+let TAIL_BUILT = false;
+function tailSlot(key) {
+  let h = (Math.imul(key, 2654435761) >>> 0) & TAIL_MASK;
+  while (TAIL_VALS[h] !== -1 && TAIL_KEYS[h] !== key) h = (h + 1) & TAIL_MASK;
+  return h;
+}
 function buildTail() {
-  if (TAIL) return TAIL;
-  const map = new Map();
-  map.set(0, 0); // solved: dist 0, no predecessor move
-  // BFS queue as parallel arrays (urf, urtodf, fr, parity, lastFace).
+  if (TAIL_BUILT) return;
+  TAIL_BUILT = true;
+  const t0 = Date.now();
+  TAIL_KEYS[tailSlot(0)] = 0; TAIL_VALS[tailSlot(0)] = 0;
   const qU = [0], qE = [0], qF = [0], qP = [0], qL = [6];
   for (let qh = 0; qh < qU.length; qh++) {
     const u = qU[qh], e = qE[qh], f = qF[qh], pa = qP[qh], last = qL[qh];
-    const dist = (map.get(tailKey(u, e, f, pa)) >> 5);
+    const dist = TAIL_VALS[tailSlot(tailKey(u, e, f, pa))] >> 5;
     if (dist >= TAIL_K) continue;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
@@ -477,22 +485,21 @@ function buildTail() {
       const nu = T.URFtoDLF[u * 18 + m], ne = T.URtoDF[e * 18 + m],
         nf = T.FRtoBR[f * 18 + m], npa = PARITY_MOVE[pa][m];
       const key = tailKey(nu, ne, nf, npa);
-      if (map.has(key)) continue;
-      // From the new state, invMove(m) steps back toward solved.
-      map.set(key, (dist + 1) * 32 + (invMove(m) + 1));
+      const slot = tailSlot(key);
+      if (TAIL_VALS[slot] !== -1) continue;
+      TAIL_KEYS[slot] = key;
+      TAIL_VALS[slot] = (dist + 1) * 32 + (invMove(m) + 1);
       qU.push(nu); qE.push(ne); qF.push(nf); qP.push(npa); qL.push((m / 3) | 0);
     }
   }
-  TAIL = map; return map;
+  if (process.env.DEBUG) console.error(`tail states=${qU.length} buildMs=${Date.now() - t0}`);
 }
-// Rebuild the phase-2 moves that solve a G1 state (urf, urtodf, fr, parity).
-// Returns the move list, or null when the state is outside the tail map.
 function tailMoves(u, e, f, pa) {
   const out = [];
   let cu = u, ce = e, cf = f, cpa = pa;
   for (;;) {
-    const packed = TAIL.get(tailKey(cu, ce, cf, cpa));
-    if (packed === undefined) return null;
+    const packed = TAIL_VALS[tailSlot(tailKey(cu, ce, cf, cpa))];
+    if (packed === -1) return null;
     const dist = packed >> 5, mv = (packed & 31) - 1;
     if (dist === 0) return out;
     out.push(mv);
@@ -501,18 +508,21 @@ function tailMoves(u, e, f, pa) {
   }
 }
 function tailDist(u, e, f, pa) {
-  const packed = TAIL.get(tailKey(u, e, f, pa));
-  return packed === undefined ? 99 : (packed >> 5);
+  const packed = TAIL_VALS[tailSlot(tailKey(u, e, f, pa))];
+  return packed === -1 ? 99 : (packed >> 5);
 }
 
 // ---------------------------------------------------------------- node budget
 // Deterministic: every search counts nodes, never the clock.  Two runs with
 // the same inputs write the same bytes.
 const BUDGET = { spent: 0, limit: 120000000, stop: false };
+let GLOBAL_NODES = 0;
 const STATS = { fwd: 0, cands: 0 };
 // Deepest phase-1 level enumerated.  11 is ~15x cheaper per axis than 12
 // and still reaches most tail hits; 12 does not finish inside the budget.
-const D1_MAX = 11;
+let D1_MAX = 11;
+let MAX_CANDS = 80;
+let FWD_CAP = 20000;
 const NODES_PER_CUBE = 60000000;
 
 // ---------------------------------------------------------------- phase 2
@@ -538,7 +548,6 @@ function solvePhase2(u0, e0, f0, pa0, lastFace, maxLen) {
   // Cap the forward search per candidate: a single candidate must never
   // eat the budget that the remaining enumeration and candidates need.
   let fwdHere = 0;
-  const FWD_CAP = 20000;
   const rec = (depth) => {
     if (stop || depth >= 5 || depth + 1 >= bestD) return;
     if (depth + d2From(fU[depth], fE[depth], fF[depth], fP[depth]) >= bestD) return;
@@ -678,8 +687,7 @@ function processCandidates(cands, bestBox, rot, dir) {
   idxs.sort((a, b) => (cands.d1[a] + cands.d2[a]) - (cands.d1[b] + cands.d2[b]));
   // Only the best few by lower bound are worth an exact forward phase-2;
   // the rest almost never improve the incumbent and cost the most nodes.
-  const MAX_CANDS_PER_CALL = 80;
-  for (let ii = 0; ii < idxs.length && ii < MAX_CANDS_PER_CALL; ii++) {
+  for (let ii = 0; ii < idxs.length && ii < MAX_CANDS; ii++) {
     const i = idxs[ii];
     if (BUDGET.stop || bestBox.len <= 15) break;
     if (cands.d1[i] + cands.d2[i] >= bestBox.len) break;
@@ -708,33 +716,38 @@ function searchAxis(cube, rot, dir, bestBox) {
 }
 
 // ---------------------------------------------------------------- per-cube solver
-function solveCube(facelets) {
-  const orig = fromFacelets(facelets);
-  if (!orig) return [];
-  if (orig.solved()) return [];
-  // The per-cube node budget is split equally over the six searches
-  // (3 axes x normal/inverse): a shared budget would let the normal
-  // direction eat everything and starve the inverse (NISS) direction,
-  // which is where several cubes find their best solution.
-  const PER_SEARCH = Math.max(1000000, Math.floor(NODES_PER_CUBE / 6));
-  let cubeNodes = 0;
-  const bestBox = { len: 99, moves: null, rot: null, dir: 0 };
+function runSearches(orig, bestBox, perSearch) {
+  let nodes = 0;
   const rots = threeRotations();
   for (let dir = 0; dir < 2; dir++) {
     const target = dir === 0 ? orig : orig.invert();
     const targetFl = toFacelets(target);
     for (const rot of rots) {
       if (bestBox.len <= 15) break;
-      BUDGET.spent = 0; BUDGET.stop = false; BUDGET.limit = PER_SEARCH;
+      BUDGET.spent = 0; BUDGET.stop = false; BUDGET.limit = perSearch;
       const cube = fromFacelets(transformString(targetFl, rot));
       searchAxis(cube, rot, dir, bestBox);
-      cubeNodes += BUDGET.spent;
+      nodes += BUDGET.spent;
     }
     if (dir === 0 && bestBox.len <= 16) break; // normal already excellent; skip inverse
     if (bestBox.len <= 15) break;
   }
+  return nodes;
+}
+function solveCube(facelets) {
+  const orig = fromFacelets(facelets);
+  if (!orig) return [];
+  if (orig.solved()) return [];
+  const bestBox = { len: 99, moves: null, rot: null, dir: 0 };
+  D1_MAX = 11; MAX_CANDS = 120; FWD_CAP = 25000;
+  let cubeNodes = runSearches(orig, bestBox, 8000000);
+  if (bestBox.len >= 18 && GLOBAL_NODES < 620000000) {
+    D1_MAX = 12; MAX_CANDS = 600; FWD_CAP = 40000;
+    cubeNodes += runSearches(orig, bestBox, 18000000);
+  }
+  GLOBAL_NODES += cubeNodes;
   if (!bestBox.moves) return [];
-  if (process.env.DEBUG) console.error(`nodes=${cubeNodes} fwd=${STATS.fwd} cands=${STATS.cands} best=${bestBox.len}`);
+  if (process.env.DEBUG) console.error(`nodes=${cubeNodes} best=${bestBox.len}`);
   let moves = bestBox.moves.map(m => untransformMove(m, bestBox.rot));
   if (bestBox.dir === 1) moves = moves.reverse().map(invMove);
   const check = fromFacelets(facelets);
