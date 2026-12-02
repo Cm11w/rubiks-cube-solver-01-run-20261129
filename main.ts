@@ -523,7 +523,7 @@ const STATS = { fwd: 0, cands: 0 };
 let D1_MAX = 11;
 let MAX_CANDS = 80;
 let FWD_CAP = 20000;
-const NODES_PER_CUBE = 60000000;
+const NODES_PER_CUBE = 22000000;
 
 // ---------------------------------------------------------------- phase 2
 const d2From = (u, e, f, pa) => {
@@ -739,10 +739,10 @@ function solveCube(facelets) {
   if (!orig) return [];
   if (orig.solved()) return [];
   const bestBox = { len: 99, moves: null, rot: null, dir: 0 };
-  D1_MAX = 11; MAX_CANDS = 120; FWD_CAP = 25000;
+  D1_MAX = 11; MAX_CANDS = 80; FWD_CAP = 15000;
   let cubeNodes = runSearches(orig, bestBox, 8000000);
-  if (bestBox.len >= 18 && GLOBAL_NODES < 620000000) {
-    D1_MAX = 12; MAX_CANDS = 600; FWD_CAP = 40000;
+  if (bestBox.len >= 18 && GLOBAL_NODES < 200000000) {
+    D1_MAX = 12; MAX_CANDS = 150; FWD_CAP = 40000;
     cubeNodes += runSearches(orig, bestBox, 18000000);
   }
   GLOBAL_NODES += cubeNodes;
